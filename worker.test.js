@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "./worker.js";
+import worker, { QueueDurableObject } from "./worker.js";
 
 const TEST_WEBHOOK_SECRET = "dummy-webhook-secret-for-tests-only";
 const TEST_QUEUE_TOKEN = "dummy-queue-token-for-tests-only";
 const ALLOWED_REPO = "example-org/example-repo";
+const SECOND_ALLOWED_REPO = "example-org/another-repo";
 const TEST_ALLOWED_REPOS = [
   "example-org/example-repo",
   "example-org/another-repo",
@@ -12,27 +13,212 @@ const TEST_ALLOWED_REPOS = [
   "example-org/MixedCaseRepo",
 ].join(", ");
 
-function createMockKV(initial = {}) {
-  const store = new Map(Object.entries(initial));
-  const stats = { getCount: 0, putCount: 0 };
+const MAX_BODY_BYTES = 512 * 1024;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * DAY_MS;
 
-  return {
+function cloneValue(value) {
+  return value === undefined ? undefined : structuredClone(value);
+}
+
+/**
+ * In-memory mock of Cloudflare Durable Object storage (SQLite-backed KV API)
+ * plus blockConcurrencyWhile, optional async latency (to expose races if serialization fails),
+ * and an injectable clock for deterministic TTL/rate-limit testing.
+ */
+function createMockStorage({ initial = {}, asyncDelayMs = 0 } = {}) {
+  const store = new Map();
+  for (const [k, v] of Object.entries(initial)) {
+    store.set(k, cloneValue(v));
+  }
+
+  const stats = {
+    getCount: 0,
+    putCount: 0,
+    deleteCount: 0,
+    listCount: 0,
+    blockConcurrencyCount: 0,
+  };
+
+  async function maybeYield() {
+    if (asyncDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, asyncDelayMs));
+    } else {
+      await Promise.resolve();
+    }
+  }
+
+  const storage = {
     store,
     stats,
-    async get(key) {
+    async get(keyOrKeys) {
       stats.getCount += 1;
-      return store.has(key) ? store.get(key) : null;
+      await maybeYield();
+      if (Array.isArray(keyOrKeys)) {
+        const result = new Map();
+        for (const key of keyOrKeys) {
+          if (store.has(key)) {
+            result.set(key, cloneValue(store.get(key)));
+          }
+        }
+        return result;
+      }
+      return store.has(keyOrKeys) ? cloneValue(store.get(keyOrKeys)) : undefined;
     },
-    async put(key, value) {
+    async put(keyOrEntries, value) {
       stats.putCount += 1;
-      store.set(key, String(value));
+      await maybeYield();
+      if (typeof keyOrEntries === "string") {
+        store.set(keyOrEntries, cloneValue(value));
+        return;
+      }
+      for (const [k, v] of Object.entries(keyOrEntries)) {
+        store.set(k, cloneValue(v));
+      }
+    },
+    async delete(keyOrKeys) {
+      stats.deleteCount += 1;
+      await maybeYield();
+      if (Array.isArray(keyOrKeys)) {
+        let deleted = 0;
+        for (const key of keyOrKeys) {
+          if (store.delete(key)) {
+            deleted += 1;
+          }
+        }
+        return deleted;
+      }
+      return store.delete(keyOrKeys);
+    },
+    async list({ prefix, start, startAfter, end, reverse = false, limit } = {}) {
+      stats.listCount += 1;
+      await maybeYield();
+      let keys = Array.from(store.keys()).sort();
+      if (prefix !== undefined) {
+        keys = keys.filter((k) => k.startsWith(prefix));
+      }
+      if (start !== undefined) {
+        keys = keys.filter((k) => k >= start);
+      }
+      if (startAfter !== undefined) {
+        keys = keys.filter((k) => k > startAfter);
+      }
+      if (end !== undefined) {
+        keys = keys.filter((k) => k < end);
+      }
+      if (reverse) {
+        keys.reverse();
+      }
+      if (limit !== undefined) {
+        keys = keys.slice(0, limit);
+      }
+      const result = new Map();
+      for (const k of keys) {
+        result.set(k, cloneValue(store.get(k)));
+      }
+      return result;
+    },
+  };
+
+  return storage;
+}
+
+function createMockDO({
+  initial = {},
+  asyncDelayMs = 0,
+  startTimeMs = Date.parse("2026-12-30T00:00:00.000Z"),
+} = {}) {
+  let currentTimeMs = startTimeMs;
+  const instances = new Map();
+  const storages = new Map();
+  const namesUsed = [];
+
+  function getOrCreateInstance(idStr) {
+    if (!instances.has(idStr)) {
+      const storage = createMockStorage({ initial, asyncDelayMs });
+      let gate = Promise.resolve();
+      const ctx = {
+        storage,
+        async blockConcurrencyWhile(callback) {
+          storage.stats.blockConcurrencyCount += 1;
+          const prev = gate;
+          let release;
+          gate = new Promise((resolve) => {
+            release = resolve;
+          });
+          await prev;
+          try {
+            return await callback();
+          } finally {
+            release();
+          }
+        },
+      };
+      const instance = new QueueDurableObject(ctx, {}, { now: () => currentTimeMs });
+      instances.set(idStr, instance);
+      storages.set(idStr, storage);
+    }
+    return instances.get(idStr);
+  }
+
+  // Eagerly create the default instance so tests can inspect storage even before requests.
+  getOrCreateInstance("name:default");
+
+  return {
+    namesUsed,
+    get storage() {
+      return storages.get("name:default");
+    },
+    get store() {
+      return storages.get("name:default").store;
+    },
+    get stats() {
+      return storages.get("name:default").stats;
+    },
+    now() {
+      return currentTimeMs;
+    },
+    setTime(ms) {
+      currentTimeMs = ms;
+    },
+    advanceTime(deltaMs) {
+      currentTimeMs += deltaMs;
+    },
+    getStoredEvents() {
+      const events = [];
+      const keys = Array.from(storages.get("name:default").store.keys())
+        .filter((k) => k.startsWith("ev:"))
+        .sort();
+      for (const k of keys) {
+        events.push(storages.get("name:default").store.get(k));
+      }
+      return events;
+    },
+    getRawStorageSnapshot() {
+      return JSON.stringify(
+        Object.fromEntries(storages.get("name:default").store.entries()),
+      );
+    },
+    idFromName(name) {
+      namesUsed.push(name);
+      return { toString: () => `name:${name}`, name };
+    },
+    get(id) {
+      const key = typeof id === "string" ? id : id.toString();
+      const instance = getOrCreateInstance(key);
+      return {
+        fetch(request) {
+          return instance.fetch(request);
+        },
+      };
     },
   };
 }
 
-function createEnv(overrides = {}) {
+function createEnv(overrides = {}, doOptions = {}) {
+  const queueDo = overrides.QUEUE_DO ?? createMockDO(doOptions);
   return {
-    QUEUE: createMockKV(),
+    QUEUE_DO: queueDo,
     GITHUB_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
     QUEUE_TOKEN: TEST_QUEUE_TOKEN,
     ALLOWED_REPOS: TEST_ALLOWED_REPOS,
@@ -127,7 +313,7 @@ function makeQueueRequest({
   return new Request(url, { method, headers });
 }
 
-test("1. POST /webhook stores summarized event with valid signature, truncates title to 120 chars, and excludes body", async () => {
+test("1. POST /webhook stores summarized event in DO with valid signature, truncates title to 120 chars, and excludes body", async () => {
   const env = createEnv();
   const longTitle = "あ".repeat(119) + "🚀" + "余分な文字列";
   const payload = {
@@ -158,11 +344,10 @@ test("1. POST /webhook stores summarized event with valid signature, truncates t
   assert.equal(res.headers.get("content-type"), "application/json");
   assert.deepEqual(await res.json(), { ok: true, seq: 1 });
 
-  const rawStored = env.QUEUE.store.get("events");
-  assert.ok(rawStored);
-  assert.equal(rawStored.includes("DO_NOT_STORE_THIS_BODY_CONTENT_12345"), false);
+  const snapshot = env.QUEUE_DO.getRawStorageSnapshot();
+  assert.equal(snapshot.includes("DO_NOT_STORE_THIS_BODY_CONTENT_12345"), false);
 
-  const stored = JSON.parse(rawStored);
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored.length, 1);
   assert.equal(stored[0].seq, 1);
   assert.match(stored[0].ts, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
@@ -174,10 +359,11 @@ test("1. POST /webhook stores summarized event with valid signature, truncates t
   assert.equal(stored[0].title, "あ".repeat(119) + "🚀");
   assert.equal(stored[0].url, `https://github.com/${ALLOWED_REPO}/pull/42`);
   assert.equal(stored[0].sender, "octocat");
-  assert.equal(stored[0].delivery, "delivery-pr-42");
+  assert.equal("delivery" in stored[0], false);
+  assert.deepEqual(env.QUEUE_DO.namesUsed, ["default"]);
 });
 
-test("1b. POST /webhook extracts fields across issue, issue_comment, release, discussion, push, and all allowlisted repos", async () => {
+test("1b. POST /webhook extracts fields across issue, issue_comment, release, discussion, push, workflow_run, workflow_job, check_run, and all allowlisted repos", async () => {
   const env = createEnv();
   const cases = [
     {
@@ -297,6 +483,50 @@ test("1b. POST /webhook extracts fields across issue, issue_comment, release, di
         sender: "dave",
       },
     },
+    {
+      repo: "example-org/example-repo",
+      event: "workflow_run",
+      delivery: "d-workflow-run",
+      payload: {
+        action: "completed",
+        repository: { full_name: "example-org/example-repo" },
+        workflow_run: {
+          run_number: 88,
+          display_title: "CI Build",
+          name: "CI",
+          html_url: "https://github.com/example-org/example-repo/actions/runs/88",
+        },
+        sender: { login: "ci-bot" },
+      },
+      expected: {
+        action: "completed",
+        number: 88,
+        title: "CI Build",
+        url: "https://github.com/example-org/example-repo/actions/runs/88",
+        sender: "ci-bot",
+      },
+    },
+    {
+      repo: "example-org/example-repo",
+      event: "check_run",
+      delivery: "d-check-run",
+      payload: {
+        action: "completed",
+        repository: { full_name: "example-org/example-repo" },
+        check_run: {
+          name: "unit-tests",
+          html_url: "https://github.com/example-org/example-repo/runs/999",
+        },
+        sender: { login: "ci-bot" },
+      },
+      expected: {
+        action: "completed",
+        number: null,
+        title: "unit-tests",
+        url: "https://github.com/example-org/example-repo/runs/999",
+        sender: "ci-bot",
+      },
+    },
   ];
 
   for (let i = 0; i < cases.length; i++) {
@@ -311,7 +541,7 @@ test("1b. POST /webhook extracts fields across issue, issue_comment, release, di
     assert.deepEqual(await res.json(), { ok: true, seq: i + 1 });
   }
 
-  const stored = JSON.parse(env.QUEUE.store.get("events"));
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored.length, cases.length);
   for (let i = 0; i < cases.length; i++) {
     const c = cases[i];
@@ -323,9 +553,9 @@ test("1b. POST /webhook extracts fields across issue, issue_comment, release, di
     assert.equal(stored[i].url, c.expected.url);
     assert.equal(stored[i].sender, c.expected.sender);
   }
-  const rawStored = env.QUEUE.store.get("events");
-  assert.equal(rawStored.includes("detailed commit body"), false);
-  assert.equal(rawStored.includes("Secret comment body"), false);
+  const snapshot = env.QUEUE_DO.getRawStorageSnapshot();
+  assert.equal(snapshot.includes("detailed commit body"), false);
+  assert.equal(snapshot.includes("Secret comment body"), false);
 });
 
 test("1c. POST /webhook normalizes type-confused fields (e.g. number:\"7\", sender.login:[\"a\"]) to null", async () => {
@@ -355,7 +585,7 @@ test("1c. POST /webhook normalizes type-confused fields (e.g. number:\"7\", send
     env,
   );
   assert.equal(res.status, 200);
-  const stored = JSON.parse(env.QUEUE.store.get("events"));
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored.length, 1);
   assert.equal(stored[0].action, null);
   assert.equal(stored[0].number, null);
@@ -393,9 +623,11 @@ test("1d. POST /webhook prioritizes review.html_url for pull_request_review", as
     env,
   );
   assert.equal(res.status, 200);
-  const rawStored = env.QUEUE.store.get("events");
-  assert.equal(rawStored.includes("DO_NOT_STORE_REVIEW_BODY"), false);
-  const stored = JSON.parse(rawStored);
+  assert.equal(
+    env.QUEUE_DO.getRawStorageSnapshot().includes("DO_NOT_STORE_REVIEW_BODY"),
+    false,
+  );
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored[0].event, "pull_request_review");
   assert.equal(stored[0].number, 55);
   assert.equal(
@@ -428,9 +660,11 @@ test("1e. POST /webhook prioritizes comment.html_url for commit_comment fallback
     env,
   );
   assert.equal(res.status, 200);
-  const rawStored = env.QUEUE.store.get("events");
-  assert.equal(rawStored.includes("DO_NOT_STORE_COMMIT_COMMENT_BODY"), false);
-  const stored = JSON.parse(rawStored);
+  assert.equal(
+    env.QUEUE_DO.getRawStorageSnapshot().includes("DO_NOT_STORE_COMMIT_COMMENT_BODY"),
+    false,
+  );
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored[0].event, "commit_comment");
   assert.equal(stored[0].number, null);
   assert.equal(
@@ -439,11 +673,13 @@ test("1e. POST /webhook prioritizes comment.html_url for commit_comment fallback
   );
 });
 
-test("1f. POST /webhook truncates action (100), sender (100), and url (2048) by Unicode code points", async () => {
+test("1f. POST /webhook truncates event (100), action (100), sender (100), and url (2048) by Unicode code points", async () => {
   const env = createEnv();
+  const exactEvent = "e".repeat(100);
   const exactAction = "a".repeat(100);
   const exactSender = "s".repeat(100);
-  const exactUrl = "https://github.com/" + "u".repeat(2048 - "https://github.com/".length);
+  const exactUrl =
+    "https://github.com/" + "u".repeat(2048 - "https://github.com/".length);
 
   const resExact = await worker.fetch(
     await makeWebhookRequest({
@@ -452,13 +688,14 @@ test("1f. POST /webhook truncates action (100), sender (100), and url (2048) by 
         repository: { full_name: ALLOWED_REPO, html_url: exactUrl },
         sender: { login: exactSender },
       },
-      event: "issues",
+      event: exactEvent,
       delivery: "d-exact-limits",
     }),
     env,
   );
   assert.equal(resExact.status, 200);
 
+  const overEvent = "x".repeat(99) + "y" + "extra-event-name";
   const overAction = "あ".repeat(99) + "🚀" + "extra";
   const overSender = "b".repeat(99) + "🔥" + "extra";
   const overUrl = "https://github.com/" + "x".repeat(2100);
@@ -470,19 +707,22 @@ test("1f. POST /webhook truncates action (100), sender (100), and url (2048) by 
         repository: { full_name: ALLOWED_REPO, html_url: overUrl },
         sender: { login: overSender },
       },
-      event: "issues",
+      event: overEvent,
       delivery: "d-over-limits",
     }),
     env,
   );
   assert.equal(resOver.status, 200);
 
-  const stored = JSON.parse(env.QUEUE.store.get("events"));
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored.length, 2);
+  assert.equal(stored[0].event, exactEvent);
   assert.equal(stored[0].action, exactAction);
   assert.equal(stored[0].sender, exactSender);
   assert.equal(stored[0].url, exactUrl);
 
+  assert.equal(Array.from(stored[1].event).length, 100);
+  assert.equal(stored[1].event, "x".repeat(99) + "y");
   assert.equal(Array.from(stored[1].action).length, 100);
   assert.equal(stored[1].action, "あ".repeat(99) + "🚀");
   assert.equal(Array.from(stored[1].sender).length, 100);
@@ -511,7 +751,7 @@ test("2. POST /webhook rejects missing, malformed, or invalid signatures with 40
     const res = await worker.fetch(req, env);
     assert.equal(res.status, 401);
     assert.equal(res.headers.get("content-type"), "application/json");
-    assert.equal(env.QUEUE.stats.putCount, 0);
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
   }
 
   // Signed with a different secret
@@ -522,7 +762,7 @@ test("2. POST /webhook rejects missing, malformed, or invalid signatures with 40
   });
   const resWrongSecret = await worker.fetch(reqWrongSecret, envWrongSecret);
   assert.equal(resWrongSecret.status, 401);
-  assert.equal(envWrongSecret.QUEUE.stats.putCount, 0);
+  assert.equal(envWrongSecret.QUEUE_DO.stats.putCount, 0);
 
   // Body tampered after signing
   const originalBody = JSON.stringify(payload);
@@ -535,9 +775,9 @@ test("2. POST /webhook rejects missing, malformed, or invalid signatures with 40
   });
   const resTampered = await worker.fetch(reqTampered, envTampered);
   assert.equal(resTampered.status, 401);
-  assert.equal(envTampered.QUEUE.stats.putCount, 0);
+  assert.equal(envTampered.QUEUE_DO.stats.putCount, 0);
+
   // Valid signature with only the final hex digit modified -> 401
-  // Detects mutation to prefix-only comparison.
   const validSig = await signBody(originalBody);
   const lastChar = validSig[validSig.length - 1];
   const flippedLastChar = lastChar === "0" ? "1" : "0";
@@ -549,13 +789,15 @@ test("2. POST /webhook rejects missing, malformed, or invalid signatures with 40
   });
   const resLastDigit = await worker.fetch(reqLastDigit, envLastDigit);
   assert.equal(resLastDigit.status, 401);
-  assert.equal(envLastDigit.QUEUE.stats.putCount, 0);
+  assert.equal(envLastDigit.QUEUE_DO.stats.putCount, 0);
 });
 
-test("2b. POST /webhook fails closed with 500 when GITHUB_WEBHOOK_SECRET is empty or missing key (undefined)", async () => {
+test("2b. POST /webhook fails closed with 500 when GITHUB_WEBHOOK_SECRET or QUEUE_DO is missing", async () => {
   const envs = [
     createEnv({ GITHUB_WEBHOOK_SECRET: "" }),
-    { QUEUE: createMockKV(), QUEUE_TOKEN: TEST_QUEUE_TOKEN },
+    { QUEUE_DO: createMockDO(), QUEUE_TOKEN: TEST_QUEUE_TOKEN, ALLOWED_REPOS: TEST_ALLOWED_REPOS },
+    createEnv({ QUEUE_DO: undefined }),
+    createEnv({ QUEUE_DO: {} }),
     {},
   ];
   for (const env of envs) {
@@ -565,17 +807,26 @@ test("2b. POST /webhook fails closed with 500 when GITHUB_WEBHOOK_SECRET is empt
     const res = await worker.fetch(req, env);
     assert.equal(res.status, 500);
     assert.equal(res.headers.get("content-type"), "application/json");
-    if (env.QUEUE) {
-      assert.equal(env.QUEUE.stats.putCount, 0);
+    if (env.QUEUE_DO?.stats) {
+      assert.equal(env.QUEUE_DO.stats.putCount, 0);
     }
   }
 });
 
+test("2c. POST /webhook returns 400 on invalid JSON or non-object JSON payload", async () => {
+  for (const rawBody of ["{invalid json", "[]", '"hello"', "null"]) {
+    const env = createEnv();
+    const req = await makeWebhookRequest({ rawBody });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 400);
+    assert.equal(res.headers.get("content-type"), "application/json");
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
+  }
+});
+
 test("2d. POST /webhook verifies signature against raw bytes for invalid UTF-8 and BOM-prefixed bodies", async () => {
-  // Invalid UTF-8 bytes: "{" + 0xFF 0xFE + "}"
   const invalidUtf8Bytes = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
 
-  // Properly signed invalid UTF-8 -> passes signature, fails UTF-8 decode with 400
   const envValidSigInvalidUtf8 = createEnv();
   const reqValidSigInvalidUtf8 = await makeWebhookRequest({
     rawBodyBytes: invalidUtf8Bytes,
@@ -586,9 +837,8 @@ test("2d. POST /webhook verifies signature against raw bytes for invalid UTF-8 a
     envValidSigInvalidUtf8,
   );
   assert.equal(resValidSigInvalidUtf8.status, 400);
-  assert.equal(envValidSigInvalidUtf8.QUEUE.stats.putCount, 0);
+  assert.equal(envValidSigInvalidUtf8.QUEUE_DO.stats.putCount, 0);
 
-  // Invalid UTF-8 signed over lossy-decoded UTF-8 text (U+FFFD replacement) -> fails signature with 401
   const lossyDecoded = new TextDecoder("utf-8", { fatal: false }).decode(
     invalidUtf8Bytes,
   );
@@ -602,9 +852,8 @@ test("2d. POST /webhook verifies signature against raw bytes for invalid UTF-8 a
     envWrongSigInvalidUtf8,
   );
   assert.equal(resWrongSigInvalidUtf8.status, 401);
-  assert.equal(envWrongSigInvalidUtf8.QUEUE.stats.putCount, 0);
+  assert.equal(envWrongSigInvalidUtf8.QUEUE_DO.stats.putCount, 0);
 
-  // UTF-8 BOM-prefixed JSON bytes
   const jsonText = JSON.stringify({
     action: "opened",
     repository: { full_name: ALLOWED_REPO },
@@ -615,7 +864,6 @@ test("2d. POST /webhook verifies signature against raw bytes for invalid UTF-8 a
   bomBytes.set([0xef, 0xbb, 0xbf], 0);
   bomBytes.set(jsonBytes, 3);
 
-  // Signed over raw bytes INCLUDING BOM -> 200 and stored
   const envBomValid = createEnv();
   const reqBomValid = await makeWebhookRequest({
     rawBodyBytes: bomBytes,
@@ -624,9 +872,8 @@ test("2d. POST /webhook verifies signature against raw bytes for invalid UTF-8 a
   });
   const resBomValid = await worker.fetch(reqBomValid, envBomValid);
   assert.equal(resBomValid.status, 200);
-  assert.equal(envBomValid.QUEUE.stats.putCount, 1);
+  assert.equal(envBomValid.QUEUE_DO.stats.putCount, 1);
 
-  // Signed over JSON text WITHOUT BOM while sending BOM-prefixed raw bytes -> 401
   const envBomWrongSig = createEnv();
   const reqBomWrongSig = await makeWebhookRequest({
     rawBodyBytes: bomBytes,
@@ -635,11 +882,10 @@ test("2d. POST /webhook verifies signature against raw bytes for invalid UTF-8 a
   });
   const resBomWrongSig = await worker.fetch(reqBomWrongSig, envBomWrongSig);
   assert.equal(resBomWrongSig.status, 401);
-  assert.equal(envBomWrongSig.QUEUE.stats.putCount, 0);
+  assert.equal(envBomWrongSig.QUEUE_DO.stats.putCount, 0);
 });
 
-test("2e. POST /webhook checks signature format and Content-Length before reading body and rejects >25MB with 413", async () => {
-  const MAX_BODY_BYTES = 25 * 1024 * 1024;
+test("2e. POST /webhook enforces 512 KiB limit via Content-Length pre-check and streaming limit (413), allowing exact 512 KiB", async () => {
   const dummyValidFormatSig = "sha256=" + "a".repeat(64);
 
   function createTrackingBodyRequest({ headers }) {
@@ -675,10 +921,10 @@ test("2e. POST /webhook checks signature format and Content-Length before readin
     assert.equal(res.status, 401);
     assert.equal(wasBodyRead(), false);
     assert.equal(req.bodyUsed, false);
-    assert.equal(env.QUEUE.stats.putCount, 0);
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
   }
 
-  // 2. Content-Length > 25MB -> 413 WITHOUT reading body
+  // 2. Content-Length > 512 KiB -> 413 WITHOUT reading body
   for (const oversized of [String(MAX_BODY_BYTES + 1), "999999999999999999999999"]) {
     const env = createEnv();
     const { req, wasBodyRead } = createTrackingBodyRequest({
@@ -693,10 +939,10 @@ test("2e. POST /webhook checks signature format and Content-Length before readin
     assert.equal(res.headers.get("content-type"), "application/json");
     assert.equal(wasBodyRead(), false);
     assert.equal(req.bodyUsed, false);
-    assert.equal(env.QUEUE.stats.putCount, 0);
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
   }
 
-  // 3. Invalid Content-Length value -> 400 WITHOUT reading body
+  // 3. Invalid Content-Length -> 400 WITHOUT reading body
   for (const badLength of ["", "-1", "abc", "12.5", "100, 100"]) {
     const env = createEnv();
     const { req, wasBodyRead } = createTrackingBodyRequest({
@@ -707,13 +953,42 @@ test("2e. POST /webhook checks signature format and Content-Length before readin
       }),
     });
     const res = await worker.fetch(req, env);
-    assert.equal(res.status, 400, `Expected 400 for Content-Length=${JSON.stringify(badLength)}`);
+    assert.equal(
+      res.status,
+      400,
+      `Expected 400 for Content-Length=${JSON.stringify(badLength)}`,
+    );
     assert.equal(wasBodyRead(), false);
     assert.equal(req.bodyUsed, false);
-    assert.equal(env.QUEUE.stats.putCount, 0);
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
   }
 
-  // 4. Missing Content-Length with normal body -> succeeds (200)
+  // 4. Exact 512 KiB payload succeeds (200)
+  {
+    const env = createEnv();
+    const baseObj = {
+      action: "opened",
+      repository: { full_name: ALLOWED_REPO },
+      issue: { number: 512, title: "Exact limit", body: "" },
+    };
+    const baseLen = Buffer.byteLength(JSON.stringify(baseObj), "utf8");
+    const padLen = MAX_BODY_BYTES - baseLen;
+    baseObj.issue.body = "x".repeat(padLen);
+    const exactBody = JSON.stringify(baseObj);
+    assert.equal(Buffer.byteLength(exactBody, "utf8"), MAX_BODY_BYTES);
+
+    const req = await makeWebhookRequest({
+      rawBody: exactBody,
+      event: "issues",
+      delivery: "d-exact-512k",
+      extraHeaders: { "Content-Length": String(MAX_BODY_BYTES) },
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, seq: 1 });
+  }
+
+  // 5. Missing Content-Length with normal chunked body -> succeeds (200)
   {
     const env = createEnv();
     const bodyText = JSON.stringify({
@@ -742,20 +1017,20 @@ test("2e. POST /webhook checks signature format and Content-Length before readin
     assert.equal(req.headers.get("Content-Length"), null);
     const res = await worker.fetch(req, env);
     assert.equal(res.status, 200);
-    assert.equal(env.QUEUE.stats.putCount, 1);
+    assert.equal(env.QUEUE_DO.stats.putCount, 1);
   }
 
-  // 5. Missing Content-Length (and spoofed small Content-Length) with >25MB actual body -> 413
+  // 6. Missing Content-Length and spoofed small Content-Length with >512 KiB streamed body -> 413
   for (const spoofedLength of [null, "10"]) {
     const env = createEnv();
-    const oneMbChunk = new Uint8Array(1024 * 1024);
+    const chunk64k = new Uint8Array(64 * 1024);
     let sentChunks = 0;
     const oversizedStream = new ReadableStream(
       {
         pull(controller) {
-          if (sentChunks < 100) {
+          if (sentChunks < 20) {
             sentChunks += 1;
-            controller.enqueue(oneMbChunk);
+            controller.enqueue(chunk64k);
           } else {
             controller.close();
           }
@@ -778,29 +1053,18 @@ test("2e. POST /webhook checks signature format and Content-Length before readin
     });
     const res = await worker.fetch(req, env);
     assert.equal(res.status, 413);
-    assert.equal(sentChunks, 26);
-    assert.equal(env.QUEUE.stats.putCount, 0);
-  }
-});
-
-test("2c. POST /webhook returns 400 on invalid JSON or non-object JSON payload", async () => {
-  for (const rawBody of ["{invalid json", "[]", '"hello"', "null"]) {
-    const env = createEnv();
-    const req = await makeWebhookRequest({ rawBody });
-    const res = await worker.fetch(req, env);
-    assert.equal(res.status, 400);
-    assert.equal(res.headers.get("content-type"), "application/json");
-    assert.equal(env.QUEUE.stats.putCount, 0);
+    assert.equal(sentChunks, 9); // 8 * 64KiB = 512KiB, 9th chunk triggers 413
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
   }
 });
 
 test("3. POST /webhook ignores repos outside allowlist (including prefix match, missing repository, or wrong case) with 202", async () => {
   const payloads = [
     { repository: { full_name: "other-org/other-repo" } },
-    { repository: { full_name: "example-org/another-repo-evil" } }, // prefix match must be rejected
-    { repository: { full_name: "example-org/mixedcaserepo" } }, // case mismatch
+    { repository: { full_name: "example-org/another-repo-evil" } },
+    { repository: { full_name: "example-org/mixedcaserepo" } },
     { repository: {} },
-    { action: "opened" }, // repository missing
+    { action: "opened" },
   ];
 
   for (const payload of payloads) {
@@ -812,7 +1076,7 @@ test("3. POST /webhook ignores repos outside allowlist (including prefix match, 
     const body = await res.json();
     assert.equal(body.ok, true);
     assert.equal(body.ignored, true);
-    assert.equal(env.QUEUE.stats.putCount, 0);
+    assert.equal(env.QUEUE_DO.stats.putCount, 0);
   }
 });
 
@@ -838,7 +1102,7 @@ test("3b. POST /webhook fails closed with 500 when ALLOWED_REPOS is unset, empty
         ok: false,
         error: "Server misconfigured",
       });
-      assert.equal(env.QUEUE.stats.putCount, 0);
+      assert.equal(env.QUEUE_DO.stats.putCount, 0);
     }
   }
 });
@@ -888,11 +1152,10 @@ test("3c. POST /webhook trims whitespace and ignores empty entries in ALLOWED_RE
     env,
   );
   assert.equal(resEmpty.status, 202);
-  assert.equal(env.QUEUE.stats.putCount, 2);
+  assert.equal(env.QUEUE_DO.stats.putCount, 2);
 });
 
 test("4. POST /webhook handles ping with 200 without saving (after signature and allowlist checks)", async () => {
-  // Allowlisted repo ping -> 200, not saved
   const env = createEnv();
   const req = await makeWebhookRequest({
     payload: {
@@ -906,18 +1169,16 @@ test("4. POST /webhook handles ping with 200 without saving (after signature and
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("content-type"), "application/json");
   assert.deepEqual(await res.json(), { ok: true, event: "ping" });
-  assert.equal(env.QUEUE.stats.putCount, 0);
+  assert.equal(env.QUEUE_DO.stats.putCount, 0);
 
-  // Non-allowlisted repo ping -> 202 (allowlist checked before ping)
   const reqDisallowed = await makeWebhookRequest({
     payload: { repository: { full_name: "someone/else" } },
     event: "ping",
   });
   const resDisallowed = await worker.fetch(reqDisallowed, env);
   assert.equal(resDisallowed.status, 202);
-  assert.equal(env.QUEUE.stats.putCount, 0);
+  assert.equal(env.QUEUE_DO.stats.putCount, 0);
 
-  // Invalid signature ping -> 401 (signature checked before ping)
   const reqBadSig = await makeWebhookRequest({
     payload: { repository: { full_name: ALLOWED_REPO } },
     event: "ping",
@@ -925,53 +1186,183 @@ test("4. POST /webhook handles ping with 200 without saving (after signature and
   });
   const resBadSig = await worker.fetch(reqBadSig, env);
   assert.equal(resBadSig.status, 401);
-  assert.equal(env.QUEUE.stats.putCount, 0);
+  assert.equal(env.QUEUE_DO.stats.putCount, 0);
 });
 
-test("5. POST /webhook deduplicates re-delivered X-GitHub-Delivery without saving again", async () => {
+test("5. POST /webhook deduplicates by body SHA-256 (including Redeliver with new delivery ID) and by delivery ID", async () => {
   const env = createEnv();
-  const payload = {
+  const payload1 = {
     action: "opened",
     repository: { full_name: ALLOWED_REPO },
     issue: { number: 1, title: "First issue" },
   };
 
+  // Initial delivery -> seq 1
   const firstRes = await worker.fetch(
-    await makeWebhookRequest({ payload, delivery: "dup-delivery-1" }),
+    await makeWebhookRequest({ payload: payload1, delivery: "dup-delivery-1" }),
     env,
   );
   assert.equal(firstRes.status, 200);
   assert.deepEqual(await firstRes.json(), { ok: true, seq: 1 });
-  assert.equal(env.QUEUE.stats.putCount, 1);
+  assert.equal(env.QUEUE_DO.stats.putCount, 1);
 
-  const secondRes = await worker.fetch(
-    await makeWebhookRequest({ payload, delivery: "dup-delivery-1" }),
+  // Exact same delivery ID + same body -> duplicate, seq 1
+  const sameDeliveryRes = await worker.fetch(
+    await makeWebhookRequest({ payload: payload1, delivery: "dup-delivery-1" }),
     env,
   );
-  assert.equal(secondRes.status, 200);
-  assert.deepEqual(await secondRes.json(), {
+  assert.equal(sameDeliveryRes.status, 200);
+  assert.deepEqual(await sameDeliveryRes.json(), {
     ok: true,
     duplicate: true,
     seq: 1,
   });
-  assert.equal(env.QUEUE.stats.putCount, 1);
+  assert.equal(env.QUEUE_DO.stats.putCount, 1);
 
-  // Missing delivery header should NOT deduplicate against another missing delivery header
-  const thirdRes = await worker.fetch(
-    await makeWebhookRequest({ payload, delivery: null }),
+  // Redeliver: DIFFERENT delivery ID but IDENTICAL body -> duplicate, seq 1
+  const redeliverRes = await worker.fetch(
+    await makeWebhookRequest({ payload: payload1, delivery: "redelivered-new-id" }),
     env,
   );
-  const fourthRes = await worker.fetch(
-    await makeWebhookRequest({ payload, delivery: null }),
+  assert.equal(redeliverRes.status, 200);
+  assert.deepEqual(await redeliverRes.json(), {
+    ok: true,
+    duplicate: true,
+    seq: 1,
+  });
+  assert.equal(env.QUEUE_DO.stats.putCount, 1);
+
+  // Same delivery ID even with different body -> duplicate, seq 1
+  const sameIdDiffBodyRes = await worker.fetch(
+    await makeWebhookRequest({
+      payload: {
+        action: "edited",
+        repository: { full_name: ALLOWED_REPO },
+        issue: { number: 1, title: "Edited title" },
+      },
+      delivery: "dup-delivery-1",
+    }),
     env,
   );
-  assert.deepEqual(await thirdRes.json(), { ok: true, seq: 2 });
-  assert.deepEqual(await fourthRes.json(), { ok: true, seq: 3 });
-  assert.equal(JSON.parse(env.QUEUE.store.get("events")).length, 3);
+  assert.equal(sameIdDiffBodyRes.status, 200);
+  assert.deepEqual(await sameIdDiffBodyRes.json(), {
+    ok: true,
+    duplicate: true,
+    seq: 1,
+  });
+  assert.equal(env.QUEUE_DO.stats.putCount, 1);
+
+  // Missing delivery header with SAME body -> duplicate by body hash
+  const missingDeliverySameBodyRes = await worker.fetch(
+    await makeWebhookRequest({ payload: payload1, delivery: null }),
+    env,
+  );
+  assert.equal(missingDeliverySameBodyRes.status, 200);
+  assert.deepEqual(await missingDeliverySameBodyRes.json(), {
+    ok: true,
+    duplicate: true,
+    seq: 1,
+  });
+
+  // Missing delivery header with DIFFERENT bodies -> NOT deduplicated against each other
+  const missingDeliveryDiff1 = await worker.fetch(
+    await makeWebhookRequest({
+      payload: {
+        action: "opened",
+        repository: { full_name: ALLOWED_REPO },
+        issue: { number: 2, title: "Second issue" },
+      },
+      delivery: null,
+    }),
+    env,
+  );
+  const missingDeliveryDiff2 = await worker.fetch(
+    await makeWebhookRequest({
+      payload: {
+        action: "opened",
+        repository: { full_name: ALLOWED_REPO },
+        issue: { number: 3, title: "Third issue" },
+      },
+      delivery: null,
+    }),
+    env,
+  );
+  assert.deepEqual(await missingDeliveryDiff1.json(), { ok: true, seq: 2 });
+  assert.deepEqual(await missingDeliveryDiff2.json(), { ok: true, seq: 3 });
+  assert.equal(env.QUEUE_DO.getStoredEvents().length, 3);
+});
+
+test("5b. Deduplication expires after 7 days allowing re-registration, and opportunistic cleanup removes expired keys safely", async () => {
+  const env = createEnv();
+  const payloadA = {
+    action: "opened",
+    repository: { full_name: ALLOWED_REPO },
+    issue: { number: 101, title: "Expiring event A" },
+  };
+  const payloadB = {
+    action: "opened",
+    repository: { full_name: ALLOWED_REPO },
+    issue: { number: 102, title: "Expiring event B" },
+  };
+
+  // T = 0: enqueue A (seq 1) and B (seq 2)
+  const resA1 = await worker.fetch(
+    await makeWebhookRequest({ payload: payloadA, delivery: "deliv-a1" }),
+    env,
+  );
+  assert.deepEqual(await resA1.json(), { ok: true, seq: 1 });
+
+  const resB1 = await worker.fetch(
+    await makeWebhookRequest({ payload: payloadB, delivery: "deliv-b1" }),
+    env,
+  );
+  assert.deepEqual(await resB1.json(), { ok: true, seq: 2 });
+
+  // T = 7 days - 1 ms: still deduplicated
+  env.QUEUE_DO.advanceTime(SEVEN_DAYS_MS - 1);
+  const resABeforeExpiry = await worker.fetch(
+    await makeWebhookRequest({ payload: payloadA, delivery: "deliv-a-redeliver" }),
+    env,
+  );
+  assert.deepEqual(await resABeforeExpiry.json(), {
+    ok: true,
+    duplicate: true,
+    seq: 1,
+  });
+
+  // T = 7 days: expired -> re-registering A succeeds as seq 3 AND cleans up expired B keys without harming new A keys
+  env.QUEUE_DO.advanceTime(1);
+  const resA2 = await worker.fetch(
+    await makeWebhookRequest({ payload: payloadA, delivery: "deliv-a2" }),
+    env,
+  );
+  assert.equal(resA2.status, 200);
+  assert.deepEqual(await resA2.json(), { ok: true, seq: 3 });
+
+  // Immediately after re-registration, A must be deduplicated against seq 3 (cleanup did NOT delete new A entry!)
+  const resA2Dup = await worker.fetch(
+    await makeWebhookRequest({ payload: payloadA, delivery: "deliv-a3" }),
+    env,
+  );
+  assert.deepEqual(await resA2Dup.json(), {
+    ok: true,
+    duplicate: true,
+    seq: 3,
+  });
+
+  // Verify expired B dedup entries and old expiry index entries were opportunistically cleaned up
+  const remainingDedupKeys = Array.from(env.QUEUE_DO.store.keys()).filter(
+    (k) =>
+      k.startsWith("dedup_hash:") ||
+      k.startsWith("dedup_delivery:") ||
+      k.startsWith("dedup_exp:"),
+  );
+  // Only A's new hash + delivery + 2 expiry index entries = 4 keys remain
+  assert.equal(remainingDedupKeys.length, 4);
 });
 
 test("6. seq increments monotonically and caps stored events at 200 by dropping oldest", async () => {
-  const env = createEnv();
+  const env = createEnv({ RATE_LIMIT_PER_MINUTE: "300" });
   const total = 205;
 
   for (let i = 1; i <= total; i++) {
@@ -989,101 +1380,420 @@ test("6. seq increments monotonically and caps stored events at 200 by dropping 
     assert.deepEqual(await res.json(), { ok: true, seq: i });
   }
 
-  const stored = JSON.parse(env.QUEUE.store.get("events"));
+  const stored = env.QUEUE_DO.getStoredEvents();
   assert.equal(stored.length, 200);
   assert.equal(stored[0].seq, 6);
   assert.equal(stored[0].number, 6);
   assert.equal(stored[stored.length - 1].seq, 205);
   assert.equal(stored[stored.length - 1].number, 205);
+
+  const queueRes = await worker.fetch(makeQueueRequest({ since: 0 }), env);
+  assert.equal(queueRes.status, 200);
+  const queueBody = await queueRes.json();
+  assert.equal(queueBody.latestSeq, 205);
+  assert.equal(queueBody.events.length, 200);
+  assert.equal(queueBody.events[0].seq, 6);
+  assert.equal(queueBody.events[199].seq, 205);
 });
 
-test("6b. next seq and latestSeq use max seq in KV array even when stored order is out of order", async () => {
-  const outOfOrderEvents = [
-    {
-      seq: 5,
-      ts: "2026-12-29T00:00:05.000Z",
-      repo: ALLOWED_REPO,
-      event: "issues",
-      action: "opened",
-      number: 5,
-      title: "Fifth",
-      url: null,
-      sender: "alice",
-      delivery: "d-5",
-    },
-    {
-      seq: 3,
-      ts: "2026-12-29T00:00:03.000Z",
-      repo: ALLOWED_REPO,
-      event: "issues",
-      action: "opened",
-      number: 3,
-      title: "Third",
-      url: null,
-      sender: "bob",
-      delivery: "d-3",
-    },
-  ];
-  const env = createEnv({
-    QUEUE: createMockKV({ events: JSON.stringify(outOfOrderEvents) }),
-  });
+test("6b. Concurrent enqueues via DO are strictly serialized with unique contiguous seq and zero lost updates", async () => {
+  // Use asyncDelayMs > 0 to force storage awaits to interleave if serialization were broken.
+  const env = createEnv({}, { asyncDelayMs: 2 });
+  const concurrency = 25;
 
-  const queueBefore = await worker.fetch(makeQueueRequest(), env);
-  assert.equal(queueBefore.status, 200);
-  const queueBeforeBody = await queueBefore.json();
-  assert.equal(queueBeforeBody.latestSeq, 5);
+  const requests = await Promise.all(
+    Array.from({ length: concurrency }, (_, idx) =>
+      makeWebhookRequest({
+        payload: {
+          action: "completed",
+          repository: { full_name: ALLOWED_REPO },
+          check_run: {
+            name: `ci-job-${idx + 1}`,
+            html_url: `https://github.com/${ALLOWED_REPO}/runs/${idx + 1}`,
+          },
+          sender: { login: "ci-bot" },
+        },
+        event: "check_run",
+        delivery: `concurrent-${idx + 1}`,
+      }),
+    ),
+  );
 
-  const webhookRes = await worker.fetch(
+  const responses = await Promise.all(
+    requests.map((req) => worker.fetch(req, env)),
+  );
+  const bodies = await Promise.all(responses.map((r) => r.json()));
+
+  for (const res of responses) {
+    assert.equal(res.status, 200);
+  }
+  const seqs = bodies.map((b) => b.seq).sort((a, b) => a - b);
+  assert.deepEqual(
+    seqs,
+    Array.from({ length: concurrency }, (_, i) => i + 1),
+  );
+
+  const stored = env.QUEUE_DO.getStoredEvents();
+  assert.equal(stored.length, concurrency);
+  assert.deepEqual(
+    stored.map((e) => e.seq),
+    Array.from({ length: concurrency }, (_, i) => i + 1),
+  );
+  assert.ok(env.QUEUE_DO.stats.blockConcurrencyCount >= concurrency);
+
+  // Concurrent identical duplicate deliveries -> exactly 1 enqueued, rest duplicate with same seq
+  const dupEnv = createEnv({}, { asyncDelayMs: 2 });
+  const sharedPayload = {
+    action: "opened",
+    repository: { full_name: ALLOWED_REPO },
+    issue: { number: 999, title: "Simultaneous duplicate" },
+  };
+  const dupRequests = await Promise.all(
+    Array.from({ length: 10 }, (_, idx) =>
+      makeWebhookRequest({
+        payload: sharedPayload,
+        event: "issues",
+        delivery: `race-dup-${idx}`,
+      }),
+    ),
+  );
+  const dupResponses = await Promise.all(
+    dupRequests.map((req) => worker.fetch(req, dupEnv)),
+  );
+  const dupBodies = await Promise.all(dupResponses.map((r) => r.json()));
+
+  const freshCount = dupBodies.filter((b) => b.ok && !b.duplicate).length;
+  const dupCount = dupBodies.filter((b) => b.ok && b.duplicate).length;
+  assert.equal(freshCount, 1);
+  assert.equal(dupCount, 9);
+  for (const b of dupBodies) {
+    assert.equal(b.seq, 1);
+  }
+  assert.equal(dupEnv.QUEUE_DO.getStoredEvents().length, 1);
+});
+
+test("6c. INITIAL_SEQ continues seq from empty DO, never rewinds, and fails closed (500) on invalid values", async () => {
+  const queueDo = createMockDO();
+  const envWithInitial = createEnv({ QUEUE_DO: queueDo, INITIAL_SEQ: "100" });
+
+  // Empty DO returns latestSeq = 100 on GET /queue without writing
+  const emptyQueueRes = await worker.fetch(
+    makeQueueRequest({ since: 100 }),
+    envWithInitial,
+  );
+  assert.equal(emptyQueueRes.status, 200);
+  assert.deepEqual(await emptyQueueRes.json(), { events: [], latestSeq: 100 });
+  assert.equal(queueDo.stats.putCount, 0);
+
+  // First webhook gets seq 101
+  const firstWebhook = await worker.fetch(
     await makeWebhookRequest({
       payload: {
         action: "opened",
         repository: { full_name: ALLOWED_REPO },
-        issue: { number: 6, title: "Sixth" },
+        issue: { number: 1, title: "After migration" },
       },
-      event: "issues",
-      delivery: "d-6",
+      delivery: "d-init-1",
     }),
-    env,
+    envWithInitial,
   );
-  assert.equal(webhookRes.status, 200);
-  assert.deepEqual(await webhookRes.json(), { ok: true, seq: 6 });
+  assert.equal(firstWebhook.status, 200);
+  assert.deepEqual(await firstWebhook.json(), { ok: true, seq: 101 });
 
-  const queueAfter = await worker.fetch(makeQueueRequest({ since: 5 }), env);
-  assert.equal(queueAfter.status, 200);
-  const queueAfterBody = await queueAfter.json();
-  assert.equal(queueAfterBody.latestSeq, 6);
-  assert.deepEqual(
-    queueAfterBody.events.map((e) => e.seq),
-    [6],
+  // Lowering or removing INITIAL_SEQ must NEVER rewind latestSeq
+  for (const nextEnv of [
+    createEnv({ QUEUE_DO: queueDo, INITIAL_SEQ: "50" }),
+    createEnv({ QUEUE_DO: queueDo, INITIAL_SEQ: "" }),
+    createEnv({ QUEUE_DO: queueDo, INITIAL_SEQ: undefined }),
+  ]) {
+    const qRes = await worker.fetch(makeQueueRequest({ since: 100 }), nextEnv);
+    assert.equal(qRes.status, 200);
+    const qBody = await qRes.json();
+    assert.equal(qBody.latestSeq, 101);
+    assert.deepEqual(
+      qBody.events.map((e) => e.seq),
+      [101],
+    );
+  }
+
+  // Non-empty DO with larger INITIAL_SEQ keeps existing persisted seq (INITIAL_SEQ only applies when DO is empty)
+  const envLargerInitial = createEnv({ QUEUE_DO: queueDo, INITIAL_SEQ: "500" });
+  const secondWebhook = await worker.fetch(
+    await makeWebhookRequest({
+      payload: {
+        action: "opened",
+        repository: { full_name: ALLOWED_REPO },
+        issue: { number: 2, title: "Second after migration" },
+      },
+      delivery: "d-init-2",
+    }),
+    envLargerInitial,
   );
+  assert.equal(secondWebhook.status, 200);
+  assert.deepEqual(await secondWebhook.json(), { ok: true, seq: 102 });
+
+  // Invalid INITIAL_SEQ -> 500 fail closed on both POST /webhook and GET /queue
+  for (const badVal of ["-1", "abc", "1.5", "1e2", "9007199254740992"]) {
+    const badEnv = createEnv({ INITIAL_SEQ: badVal });
+    const whRes = await worker.fetch(
+      await makeWebhookRequest({
+        payload: { repository: { full_name: ALLOWED_REPO } },
+      }),
+      badEnv,
+    );
+    assert.equal(whRes.status, 500, `Expected 500 on webhook for INITIAL_SEQ=${badVal}`);
+    assert.deepEqual(await whRes.json(), {
+      ok: false,
+      error: "Server misconfigured",
+    });
+
+    const qRes = await worker.fetch(makeQueueRequest(), badEnv);
+    assert.equal(qRes.status, 500, `Expected 500 on queue for INITIAL_SEQ=${badVal}`);
+    assert.deepEqual(await qRes.json(), {
+      ok: false,
+      error: "Server misconfigured",
+    });
+  }
 });
 
-test("7. GET /queue enforces Bearer authentication and fails closed when QUEUE_TOKEN is unset", async () => {
+test("6d. Per-repo rate limit enforces 429 + Retry-After, isolates repos, excludes ping/dup/disallowed, recovers after 60s, and validates env", async () => {
+  // 1. Default rate limit (60/min/repo) allows CI burst of 60 events and rejects 61st with 429
+  {
+    const env = createEnv();
+    for (let i = 1; i <= 60; i++) {
+      const res = await worker.fetch(
+        await makeWebhookRequest({
+          payload: {
+            action: "completed",
+            repository: { full_name: ALLOWED_REPO },
+            check_run: { name: `check-${i}` },
+          },
+          event: "check_run",
+          delivery: `burst-${i}`,
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+    }
+    const res61 = await worker.fetch(
+      await makeWebhookRequest({
+        payload: {
+          action: "completed",
+          repository: { full_name: ALLOWED_REPO },
+          check_run: { name: "check-61" },
+        },
+        event: "check_run",
+        delivery: "burst-61",
+      }),
+      env,
+    );
+    assert.equal(res61.status, 429);
+    assert.equal(res61.headers.get("content-type"), "application/json");
+    const retryAfter = Number(res61.headers.get("retry-after"));
+    assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 60);
+    assert.deepEqual(await res61.json(), {
+      ok: false,
+      error: "Too Many Requests",
+    });
+  }
+
+  // 2. Custom RATE_LIMIT_PER_MINUTE=3: counting rules, per-repo isolation, window recovery
+  {
+    const env = createEnv({ RATE_LIMIT_PER_MINUTE: "3" });
+
+    // ping and disallowed repos do NOT count against the rate limit
+    for (let i = 0; i < 5; i++) {
+      const pingRes = await worker.fetch(
+        await makeWebhookRequest({
+          payload: { repository: { full_name: ALLOWED_REPO } },
+          event: "ping",
+          delivery: `ping-${i}`,
+        }),
+        env,
+      );
+      assert.equal(pingRes.status, 200);
+
+      const disallowedRes = await worker.fetch(
+        await makeWebhookRequest({
+          payload: { repository: { full_name: "other-org/not-allowed" } },
+          event: "issues",
+          delivery: `disallowed-${i}`,
+        }),
+        env,
+      );
+      assert.equal(disallowedRes.status, 202);
+    }
+
+    // Enqueue 3 events at t=0, t=10s, t=20s
+    const payload1 = {
+      action: "opened",
+      repository: { full_name: ALLOWED_REPO },
+      issue: { number: 1, title: "RL 1" },
+    };
+    const r1 = await worker.fetch(
+      await makeWebhookRequest({ payload: payload1, delivery: "rl-1" }),
+      env,
+    );
+    assert.equal(r1.status, 200);
+
+    // Duplicate does NOT count against the rate limit
+    for (let i = 0; i < 5; i++) {
+      const dupRes = await worker.fetch(
+        await makeWebhookRequest({ payload: payload1, delivery: `rl-dup-${i}` }),
+        env,
+      );
+      assert.equal(dupRes.status, 200);
+      assert.deepEqual(await dupRes.json(), { ok: true, duplicate: true, seq: 1 });
+    }
+
+    env.QUEUE_DO.advanceTime(10_000); // t = 10s
+    const r2 = await worker.fetch(
+      await makeWebhookRequest({
+        payload: {
+          action: "opened",
+          repository: { full_name: ALLOWED_REPO },
+          issue: { number: 2, title: "RL 2" },
+        },
+        delivery: "rl-2",
+      }),
+      env,
+    );
+    assert.equal(r2.status, 200);
+
+    env.QUEUE_DO.advanceTime(10_000); // t = 20s
+    const r3 = await worker.fetch(
+      await makeWebhookRequest({
+        payload: {
+          action: "opened",
+          repository: { full_name: ALLOWED_REPO },
+          issue: { number: 3, title: "RL 3" },
+        },
+        delivery: "rl-3",
+      }),
+      env,
+    );
+    assert.equal(r3.status, 200);
+
+    // At t = 25s, 4th new event for ALLOWED_REPO -> 429 with Retry-After = 35s (60 - 25)
+    env.QUEUE_DO.advanceTime(5_000); // t = 25s
+    const blockedPayload = {
+      action: "opened",
+      repository: { full_name: ALLOWED_REPO },
+      issue: { number: 4, title: "RL 4 blocked then retried" },
+    };
+    const r4Blocked = await worker.fetch(
+      await makeWebhookRequest({ payload: blockedPayload, delivery: "rl-4" }),
+      env,
+    );
+    assert.equal(r4Blocked.status, 429);
+    assert.equal(r4Blocked.headers.get("retry-after"), "35");
+
+    // Duplicates of already-enqueued events STILL return 200 duplicate:true even when repo is at limit
+    const dupAtLimit = await worker.fetch(
+      await makeWebhookRequest({ payload: payload1, delivery: "rl-dup-at-limit" }),
+      env,
+    );
+    assert.equal(dupAtLimit.status, 200);
+    assert.deepEqual(await dupAtLimit.json(), {
+      ok: true,
+      duplicate: true,
+      seq: 1,
+    });
+
+    // Another repo is completely unaffected by ALLOWED_REPO's rate limit
+    const otherRepoRes = await worker.fetch(
+      await makeWebhookRequest({
+        payload: {
+          action: "opened",
+          repository: { full_name: SECOND_ALLOWED_REPO },
+          issue: { number: 1, title: "Other repo OK" },
+        },
+        delivery: "rl-other-1",
+      }),
+      env,
+    );
+    assert.equal(otherRepoRes.status, 200);
+    assert.deepEqual(await otherRepoRes.json(), { ok: true, seq: 4 });
+
+    // At t = 59.999s -> still rate limited (Retry-After: 1)
+    env.QUEUE_DO.advanceTime(34_999); // t = 59.999s
+    const r4StillBlocked = await worker.fetch(
+      await makeWebhookRequest({ payload: blockedPayload, delivery: "rl-4" }),
+      env,
+    );
+    assert.equal(r4StillBlocked.status, 429);
+    assert.equal(r4StillBlocked.headers.get("retry-after"), "1");
+
+    // At t = 60.000s -> oldest entry (t=0) leaves the 60s window -> previously 429'd payload now succeeds!
+    env.QUEUE_DO.advanceTime(1); // t = 60.000s
+    const r4Recovered = await worker.fetch(
+      await makeWebhookRequest({ payload: blockedPayload, delivery: "rl-4" }),
+      env,
+    );
+    assert.equal(r4Recovered.status, 200);
+    assert.deepEqual(await r4Recovered.json(), { ok: true, seq: 5 });
+  }
+
+  // 3. Invalid RATE_LIMIT_PER_MINUTE -> 500 fail closed; empty string -> default 60
+  {
+    const envEmpty = createEnv({ RATE_LIMIT_PER_MINUTE: "   " });
+    const resEmpty = await worker.fetch(
+      await makeWebhookRequest({
+        payload: {
+          action: "opened",
+          repository: { full_name: ALLOWED_REPO },
+          issue: { number: 1, title: "Default RL" },
+        },
+        delivery: "rl-default-check",
+      }),
+      envEmpty,
+    );
+    assert.equal(resEmpty.status, 200);
+
+    for (const badVal of ["0", "-1", "abc", "1.5", "9007199254740992"]) {
+      const badEnv = createEnv({ RATE_LIMIT_PER_MINUTE: badVal });
+      const res = await worker.fetch(
+        await makeWebhookRequest({
+          payload: { repository: { full_name: ALLOWED_REPO } },
+        }),
+        badEnv,
+      );
+      assert.equal(
+        res.status,
+        500,
+        `Expected 500 for RATE_LIMIT_PER_MINUTE=${badVal}`,
+      );
+      assert.deepEqual(await res.json(), {
+        ok: false,
+        error: "Server misconfigured",
+      });
+    }
+  }
+});
+
+test("7. GET /queue enforces Bearer authentication and fails closed when QUEUE_TOKEN or QUEUE_DO is unset", async () => {
   const env = createEnv();
 
-  // Missing header
   const resMissing = await worker.fetch(
     makeQueueRequest({ authHeader: null }),
     env,
   );
   assert.equal(resMissing.status, 401);
   assert.equal(resMissing.headers.get("content-type"), "application/json");
+  assert.equal(resMissing.headers.get("www-authenticate"), "Bearer");
 
-  // Wrong scheme
   const resWrongScheme = await worker.fetch(
     makeQueueRequest({ authHeader: `Basic ${TEST_QUEUE_TOKEN}` }),
     env,
   );
   assert.equal(resWrongScheme.status, 401);
 
-  // Empty Bearer token
   const resEmptyBearer = await worker.fetch(
     makeQueueRequest({ authHeader: "Bearer " }),
     env,
   );
   assert.equal(resEmptyBearer.status, 401);
 
-  // Mismatched token (different length & same length)
   const resWrongToken = await worker.fetch(
     makeQueueRequest({ token: "wrong-token" }),
     env,
@@ -1097,7 +1807,6 @@ test("7. GET /queue enforces Bearer authentication and fails closed when QUEUE_T
   );
   assert.equal(resSameLenWrong.status, 401);
 
-  // Only the final character differs -> 401
   const lastCharDiffToken =
     TEST_QUEUE_TOKEN.slice(0, -1) +
     (TEST_QUEUE_TOKEN.endsWith("x") ? "y" : "x");
@@ -1107,24 +1816,23 @@ test("7. GET /queue enforces Bearer authentication and fails closed when QUEUE_T
   );
   assert.equal(resLastCharDiff.status, 401);
 
-  // Empty or missing QUEUE_TOKEN key (undefined) -> fail closed (500)
-  for (const envNoToken of [
+  for (const badEnv of [
     createEnv({ QUEUE_TOKEN: "" }),
-    { QUEUE: createMockKV(), GITHUB_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET },
+    { QUEUE_DO: createMockDO(), GITHUB_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET },
+    createEnv({ QUEUE_DO: undefined }),
     {},
   ]) {
-    const resNoToken = await worker.fetch(makeQueueRequest(), envNoToken);
+    const resNoToken = await worker.fetch(makeQueueRequest(), badEnv);
     assert.equal(resNoToken.status, 500);
   }
 
-  // Valid token -> 200
   const resOk = await worker.fetch(makeQueueRequest(), env);
   assert.equal(resOk.status, 200);
   assert.equal(resOk.headers.get("content-type"), "application/json");
   assert.deepEqual(await resOk.json(), { events: [], latestSeq: 0 });
 });
 
-test("8. GET /queue filters by since, returns latestSeq, omits delivery, and rejects invalid since", async () => {
+test("8. GET /queue filters by since, returns latestSeq, omits internal fields, and rejects invalid since", async () => {
   const env = createEnv();
 
   for (let i = 1; i <= 3; i++) {
@@ -1147,7 +1855,6 @@ test("8. GET /queue filters by since, returns latestSeq, omits delivery, and rej
     );
   }
 
-  // Omitted since -> treated as 0
   const resAll = await worker.fetch(makeQueueRequest(), env);
   assert.equal(resAll.status, 200);
   const bodyAll = await resAll.json();
@@ -1172,7 +1879,6 @@ test("8. GET /queue filters by since, returns latestSeq, omits delivery, and rej
     ]);
   }
 
-  // since=0 -> all events (seq 1, 2, 3)
   const resSince0 = await worker.fetch(makeQueueRequest({ since: 0 }), env);
   assert.equal(resSince0.status, 200);
   const bodySince0 = await resSince0.json();
@@ -1182,7 +1888,6 @@ test("8. GET /queue filters by since, returns latestSeq, omits delivery, and rej
     [1, 2, 3],
   );
 
-  // since=1 -> seq 2, 3
   const resSince1 = await worker.fetch(makeQueueRequest({ since: 1 }), env);
   assert.equal(resSince1.status, 200);
   const bodySince1 = await resSince1.json();
@@ -1192,7 +1897,6 @@ test("8. GET /queue filters by since, returns latestSeq, omits delivery, and rej
     [2, 3],
   );
 
-  // since=3 and since > latestSeq -> empty events, latestSeq still 3
   const resSince3 = await worker.fetch(makeQueueRequest({ since: 3 }), env);
   assert.equal(resSince3.status, 200);
   assert.deepEqual(await resSince3.json(), { events: [], latestSeq: 3 });
@@ -1204,29 +1908,36 @@ test("8. GET /queue filters by since, returns latestSeq, omits delivery, and rej
   assert.equal(resSinceFuture.status, 200);
   assert.deepEqual(await resSinceFuture.json(), { events: [], latestSeq: 3 });
 
-  // Max safe integer is allowed; exceeding Number.MAX_SAFE_INTEGER -> 400
   const resMaxSafe = await worker.fetch(
     makeQueueRequest({ since: "9007199254740991" }),
     env,
   );
   assert.equal(resMaxSafe.status, 200);
 
-  // Invalid since values -> 400
   for (const badSince of ["-1", "abc", "1.5", "", "1e2", " 1", "9007199254740992"]) {
     const resBad = await worker.fetch(
       makeQueueRequest({ since: badSince }),
       env,
     );
-    assert.equal(resBad.status, 400, `Expected 400 for since=${JSON.stringify(badSince)}`);
+    assert.equal(
+      resBad.status,
+      400,
+      `Expected 400 for since=${JSON.stringify(badSince)}`,
+    );
     assert.equal(resBad.headers.get("content-type"), "application/json");
   }
 });
 
-test("8b. Corrupted KV value returns 500 without crashing or overwriting KV", async () => {
-  for (const corruptedValue of ["{not-json", '{"not":"array"}', '[{"seq":"bad"}]']) {
-    const env = createEnv({
-      QUEUE: createMockKV({ events: corruptedValue }),
-    });
+test("8b. Corrupted DO storage returns 500 without crashing or overwriting storage", async () => {
+  const corruptedCases = [
+    { meta: "not-an-object" },
+    { meta: { latestSeq: -5 } },
+    { "ev:0000000000000001": { seq: "bad" } },
+  ];
+
+  for (const initial of corruptedCases) {
+    const queueDo = createMockDO({ initial });
+    const env = createEnv({ QUEUE_DO: queueDo });
 
     const queueRes = await worker.fetch(makeQueueRequest(), env);
     assert.equal(queueRes.status, 500);
@@ -1247,28 +1958,28 @@ test("8b. Corrupted KV value returns 500 without crashing or overwriting KV", as
       env,
     );
     assert.equal(webhookRes.status, 500);
-    assert.equal(env.QUEUE.stats.putCount, 0);
-    assert.equal(env.QUEUE.store.get("events"), corruptedValue);
+    assert.equal(queueDo.stats.putCount, 0);
   }
 });
 
-test("8c. KV put exception returns 500 and does not leak exception message in response", async () => {
-  const secretInternalError = "KV PUT failed: 429 Too Many Requests (internal-detail-9999)";
-  const mockKv = createMockKV();
-  mockKv.put = async () => {
+test("8c. DO storage put exception returns 500 and does not leak exception message in response", async () => {
+  const secretInternalError =
+    "DO storage PUT failed: SQLITE_FULL (internal-detail-9999)";
+  const queueDo = createMockDO();
+  queueDo.storage.put = async () => {
     throw new Error(secretInternalError);
   };
-  const env = createEnv({ QUEUE: mockKv });
+  const env = createEnv({ QUEUE_DO: queueDo });
 
   const res = await worker.fetch(
     await makeWebhookRequest({
       payload: {
         action: "opened",
         repository: { full_name: ALLOWED_REPO },
-        issue: { number: 1, title: "Rate limit test" },
+        issue: { number: 1, title: "Storage error test" },
       },
       event: "issues",
-      delivery: "d-kv-put-error",
+      delivery: "d-do-put-error",
     }),
     env,
   );
@@ -1277,7 +1988,7 @@ test("8c. KV put exception returns 500 and does not leak exception message in re
   assert.equal(res.headers.get("content-type"), "application/json");
   const rawText = await res.text();
   assert.equal(rawText.includes(secretInternalError), false);
-  assert.equal(rawText.includes("429"), false);
+  assert.equal(rawText.includes("SQLITE_FULL"), false);
   assert.equal(rawText.includes("internal-detail-9999"), false);
   assert.deepEqual(JSON.parse(rawText), {
     ok: false,
@@ -1285,8 +1996,56 @@ test("8c. KV put exception returns 500 and does not leak exception message in re
   });
 });
 
+test("8d. DO recovers cleanly after transient storage put error without deadlocking subsequent requests", async () => {
+  const queueDo = createMockDO();
+  const originalPut = queueDo.storage.put.bind(queueDo.storage);
+  let shouldFail = true;
+  queueDo.storage.put = async (...args) => {
+    if (shouldFail) {
+      shouldFail = false;
+      throw new Error("transient storage failure");
+    }
+    return originalPut(...args);
+  };
+  const env = createEnv({ QUEUE_DO: queueDo });
+
+  const payload = {
+    action: "opened",
+    repository: { full_name: ALLOWED_REPO },
+    issue: { number: 101, title: "Recoverable event" },
+  };
+
+  const failRes = await worker.fetch(
+    await makeWebhookRequest({
+      payload,
+      event: "issues",
+      delivery: "d-recover-1",
+    }),
+    env,
+  );
+  assert.equal(failRes.status, 500);
+
+  // Subsequent retry with the same payload/delivery succeeds cleanly at seq=1 (not deduped, not deadlocked)
+  const retryRes = await worker.fetch(
+    await makeWebhookRequest({
+      payload,
+      event: "issues",
+      delivery: "d-recover-1",
+    }),
+    env,
+  );
+  assert.equal(retryRes.status, 200);
+  assert.deepEqual(await retryRes.json(), { ok: true, seq: 1 });
+
+  const queueRes = await worker.fetch(makeQueueRequest({ since: 0 }), env);
+  assert.equal(queueRes.status, 200);
+  const queueBody = await queueRes.json();
+  assert.equal(queueBody.latestSeq, 1);
+  assert.equal(queueBody.events.length, 1);
+  assert.equal(queueBody.events[0].title, "Recoverable event");
+});
+
 test("9. GET /health returns only { ok: true } without auth; unknown paths return 404; method mismatch returns 405", async () => {
-  // GET /health works without secrets or auth and leaks nothing
   const healthRes = await worker.fetch(
     new Request("https://example.workers.dev/health", { method: "GET" }),
     {},
@@ -1299,7 +2058,6 @@ test("9. GET /health returns only { ok: true } without auth; unknown paths retur
 
   const env = createEnv();
 
-  // Unknown paths -> 404
   for (const path of ["/", "/unknown", "/webhook/extra", "/queue/"]) {
     const res = await worker.fetch(
       new Request(`https://example.workers.dev${path}`, { method: "GET" }),
@@ -1309,7 +2067,6 @@ test("9. GET /health returns only { ok: true } without auth; unknown paths retur
     assert.equal(res.headers.get("content-type"), "application/json");
   }
 
-  // Method mismatches -> 405 with Allow header
   const mismatchCases = [
     { path: "/webhook", method: "GET", allow: "POST" },
     { path: "/webhook", method: "PUT", allow: "POST" },

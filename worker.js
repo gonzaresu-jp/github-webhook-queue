@@ -1,10 +1,23 @@
-const EVENTS_KEY = "events";
+const QUEUE_DO_NAME = "default";
 const MAX_EVENTS = 200;
 const MAX_TITLE_LENGTH = 120;
+const MAX_EVENT_LENGTH = 100;
 const MAX_ACTION_LENGTH = 100;
 const MAX_SENDER_LENGTH = 100;
 const MAX_URL_LENGTH = 2048;
-const MAX_BODY_BYTES = 25 * 1024 * 1024;
+const MAX_BODY_BYTES = 512 * 1024;
+const DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEDUP_CLEANUP_LIMIT = 64;
+const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const DEFAULT_RATE_LIMIT_PER_MINUTE = 60;
+const DO_BATCH_LIMIT = 128;
+
+const META_KEY = "meta";
+const EVENT_KEY_PREFIX = "ev:";
+const DEDUP_HASH_PREFIX = "dedup_hash:";
+const DEDUP_DELIVERY_PREFIX = "dedup_delivery:";
+const DEDUP_EXP_PREFIX = "dedup_exp:";
+const RATE_LIMIT_PREFIX = "rl:";
 
 const ROUTE_METHODS = new Map([
   ["/webhook", "POST"],
@@ -49,6 +62,24 @@ function hexToBytes(hex) {
     bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return bytes;
+}
+
+function bytesToHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function sha256Hex(input) {
+  const data = typeof input === "string" ? textEncoder.encode(input) : input;
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+function padInt(value) {
+  return String(value).padStart(16, "0");
 }
 
 function timingSafeEqualBytes(a, b) {
@@ -155,6 +186,44 @@ function parseAllowedRepos(raw) {
     }
   }
   return repos;
+}
+
+function parseOptionalInt(raw, { defaultValue, min }) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: defaultValue };
+  }
+  if (typeof raw === "number") {
+    if (Number.isSafeInteger(raw) && raw >= min) {
+      return { ok: true, value: raw };
+    }
+    return { ok: false, value: null };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, value: null };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: defaultValue };
+  }
+  if (!NON_NEGATIVE_INT_RE.test(trimmed)) {
+    return { ok: false, value: null };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    return { ok: false, value: null };
+  }
+  return { ok: true, value: parsed };
+}
+
+function parseInitialSeq(env) {
+  return parseOptionalInt(env?.INITIAL_SEQ, { defaultValue: 0, min: 0 });
+}
+
+function parseRateLimitPerMinute(env) {
+  return parseOptionalInt(env?.RATE_LIMIT_PER_MINUTE, {
+    defaultValue: DEFAULT_RATE_LIMIT_PER_MINUTE,
+    min: 1,
+  });
 }
 
 function isPlainObject(value) {
@@ -295,20 +364,17 @@ function extractTargetFields(payload, eventType) {
   };
 }
 
-function summarizeEvent({ seq, ts, repo, event, payload, delivery }) {
+function buildEventSummary({ repo, event, payload }) {
   // Intentionally extract only safe metadata fields; never persist body text or credentials.
   const target = extractTargetFields(payload, event);
   return {
-    seq,
-    ts,
     repo,
-    event,
+    event: truncateString(event, MAX_EVENT_LENGTH),
     action: truncateString(nonEmptyString(payload.action), MAX_ACTION_LENGTH),
     number: target.number,
     title: target.title,
     url: truncateString(target.url, MAX_URL_LENGTH),
     sender: truncateString(nonEmptyString(payload.sender?.login), MAX_SENDER_LENGTH),
-    delivery,
   };
 }
 
@@ -326,44 +392,358 @@ function toPublicEvent(storedEvent) {
   };
 }
 
-function getMaxSeq(events) {
-  let maxSeq = 0;
-  for (const item of events) {
-    if (item.seq > maxSeq) {
-      maxSeq = item.seq;
-    }
+function validateMeta(meta) {
+  if (meta === undefined || meta === null) {
+    return null;
   }
-  return maxSeq;
+  if (
+    !isPlainObject(meta) ||
+    !Number.isSafeInteger(meta.latestSeq) ||
+    meta.latestSeq < 0
+  ) {
+    throw new CorruptedQueueError("Stored DO queue metadata is malformed");
+  }
+  return meta;
 }
 
-async function readEvents(queueKv) {
-  const raw = await queueKv.get(EVENTS_KEY);
-  if (raw === null || raw === undefined) {
+function validateStoredEvent(item) {
+  if (
+    !isPlainObject(item) ||
+    !Number.isSafeInteger(item.seq) ||
+    item.seq < 1
+  ) {
+    throw new CorruptedQueueError("Stored DO queue contains malformed event entry");
+  }
+  return item;
+}
+
+function validateDedupEntry(entry) {
+  if (entry === undefined || entry === null) {
+    return null;
+  }
+  if (
+    !isPlainObject(entry) ||
+    !Number.isSafeInteger(entry.seq) ||
+    entry.seq < 1 ||
+    typeof entry.expiresAt !== "number" ||
+    !Number.isFinite(entry.expiresAt)
+  ) {
+    throw new CorruptedQueueError("Stored DO dedup entry is malformed");
+  }
+  return entry;
+}
+
+function validateRateLimitRecord(record) {
+  if (record === undefined || record === null) {
     return [];
   }
+  if (
+    !isPlainObject(record) ||
+    !Array.isArray(record.timestamps) ||
+    !record.timestamps.every((t) => typeof t === "number" && Number.isFinite(t))
+  ) {
+    throw new CorruptedQueueError("Stored DO rate limit record is malformed");
+  }
+  return record.timestamps;
+}
 
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new CorruptedQueueError("Stored KV queue value is not valid JSON");
+function getQueueStub(env) {
+  if (
+    !env?.QUEUE_DO ||
+    typeof env.QUEUE_DO.idFromName !== "function" ||
+    typeof env.QUEUE_DO.get !== "function"
+  ) {
+    return null;
+  }
+  const id = env.QUEUE_DO.idFromName(QUEUE_DO_NAME);
+  return env.QUEUE_DO.get(id);
+}
+
+/**
+ * Single-instance SQLite-backed Durable Object that serializes webhook queue writes,
+ * 7-day deduplication, per-repository rate limiting, and event retention.
+ */
+export class QueueDurableObject {
+  #serialChain = Promise.resolve();
+  #now;
+
+  constructor(ctx, env, options = {}) {
+    this.ctx = ctx;
+    this.env = env;
+    this.#now = typeof options.now === "function" ? options.now : () => Date.now();
   }
 
-  if (!Array.isArray(parsed)) {
-    throw new CorruptedQueueError("Stored KV queue value is not a JSON array");
-  }
+  async #runExclusive(fn) {
+    const previous = this.#serialChain;
+    let release;
+    this.#serialChain = new Promise((resolve) => {
+      release = resolve;
+    });
 
-  for (const item of parsed) {
-    if (
-      !isPlainObject(item) ||
-      !Number.isSafeInteger(item.seq) ||
-      item.seq < 1
-    ) {
-      throw new CorruptedQueueError("Stored KV queue contains malformed event entry");
+    await previous;
+    try {
+      if (typeof this.ctx?.blockConcurrencyWhile === "function") {
+        let result;
+        let caughtError;
+        let hasError = false;
+        await this.ctx.blockConcurrencyWhile(async () => {
+          try {
+            result = await fn();
+          } catch (error) {
+            caughtError = error;
+            hasError = true;
+          }
+        });
+        if (hasError) {
+          throw caughtError;
+        }
+        return result;
+      }
+      return await fn();
+    } finally {
+      release();
     }
   }
 
-  return parsed;
+  async #resolveCurrentLatestSeq(initialSeq) {
+    const meta = validateMeta(await this.ctx.storage.get(META_KEY));
+    if (meta !== null) {
+      return meta.latestSeq;
+    }
+
+    const latestEvents = await this.ctx.storage.list({
+      prefix: EVENT_KEY_PREFIX,
+      reverse: true,
+      limit: 1,
+    });
+    if (latestEvents.size > 0) {
+      const latestEvent = validateStoredEvent(latestEvents.values().next().value);
+      return latestEvent.seq;
+    }
+
+    return initialSeq;
+  }
+
+  async #deleteKeysInBatches(keys) {
+    for (let i = 0; i < keys.length; i += DO_BATCH_LIMIT) {
+      await this.ctx.storage.delete(keys.slice(i, i + DO_BATCH_LIMIT));
+    }
+  }
+
+  async #trimExcessEvents() {
+    const eventMap = await this.ctx.storage.list({ prefix: EVENT_KEY_PREFIX });
+    const excessCount = eventMap.size - MAX_EVENTS;
+    if (excessCount <= 0) {
+      return;
+    }
+
+    const keysToDelete = [];
+    for (const key of eventMap.keys()) {
+      keysToDelete.push(key);
+      if (keysToDelete.length >= excessCount) {
+        break;
+      }
+    }
+    await this.#deleteKeysInBatches(keysToDelete);
+  }
+
+  async #cleanupExpiredDedup(nowMs) {
+    const expiredIndex = await this.ctx.storage.list({
+      prefix: DEDUP_EXP_PREFIX,
+      end: `${DEDUP_EXP_PREFIX}${padInt(nowMs + 1)}`,
+      limit: DEDUP_CLEANUP_LIMIT,
+    });
+    if (expiredIndex.size === 0) {
+      return;
+    }
+
+    const keysToDelete = [...expiredIndex.keys()];
+    const uniqueTargetKeys = [...new Set(expiredIndex.values())];
+    const currentTargets = await this.ctx.storage.get(uniqueTargetKeys);
+
+    for (const targetKey of uniqueTargetKeys) {
+      const current = currentTargets.get(targetKey);
+      if (
+        current !== undefined &&
+        isPlainObject(current) &&
+        typeof current.expiresAt === "number" &&
+        current.expiresAt <= nowMs
+      ) {
+        keysToDelete.push(targetKey);
+      }
+    }
+
+    await this.#deleteKeysInBatches(keysToDelete);
+  }
+
+  async #handleEnqueue(payload) {
+    const {
+      summary,
+      bodyHash,
+      deliveryHash,
+      initialSeq,
+      rateLimitPerMinute,
+    } = payload;
+
+    return this.#runExclusive(async () => {
+      const nowMs = this.#now();
+
+      // 1. Validate queue state and compute baseline seq without rewinding.
+      const currentLatestSeq = await this.#resolveCurrentLatestSeq(initialSeq);
+
+      // 2. Check 7-day deduplication (body SHA-256 hash + optional delivery ID hash)
+      //    before rate limiting so duplicates do not consume rate limit quota.
+      const dedupHashKey = `${DEDUP_HASH_PREFIX}${bodyHash}`;
+      const dedupDeliveryKey = deliveryHash
+        ? `${DEDUP_DELIVERY_PREFIX}${deliveryHash}`
+        : null;
+
+      const hashEntry = validateDedupEntry(await this.ctx.storage.get(dedupHashKey));
+      if (hashEntry !== null && hashEntry.expiresAt > nowMs) {
+        return jsonResponse({ ok: true, duplicate: true, seq: hashEntry.seq }, 200);
+      }
+
+      if (dedupDeliveryKey !== null) {
+        const deliveryEntry = validateDedupEntry(
+          await this.ctx.storage.get(dedupDeliveryKey),
+        );
+        if (deliveryEntry !== null && deliveryEntry.expiresAt > nowMs) {
+          return jsonResponse(
+            { ok: true, duplicate: true, seq: deliveryEntry.seq },
+            200,
+          );
+        }
+      }
+
+      // 3. Enforce per-repository sliding-window rate limit for new enqueues only.
+      const rateLimitKey = `${RATE_LIMIT_PREFIX}${summary.repo}`;
+      const existingTimestamps = validateRateLimitRecord(
+        await this.ctx.storage.get(rateLimitKey),
+      );
+      const activeTimestamps = existingTimestamps.filter(
+        (ts) => nowMs - ts < RATE_LIMIT_WINDOW_MS,
+      );
+
+      if (activeTimestamps.length >= rateLimitPerMinute) {
+        const oldest = activeTimestamps.reduce(
+          (min, ts) => (ts < min ? ts : min),
+          activeTimestamps[0],
+        );
+        const retryAfterMs = Math.max(1, oldest + RATE_LIMIT_WINDOW_MS - nowMs);
+        const retryAfterSeconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+        return jsonResponse(
+          { ok: false, error: "Too Many Requests" },
+          429,
+          { "retry-after": String(retryAfterSeconds) },
+        );
+      }
+
+      // 4. Allocate monotonic seq and atomically persist event, metadata, dedup, and rate limit.
+      const nextSeq = currentLatestSeq + 1;
+      if (!Number.isSafeInteger(nextSeq)) {
+        throw new Error("Sequence number overflow");
+      }
+
+      const eventRecord = {
+        seq: nextSeq,
+        ts: new Date(nowMs).toISOString(),
+        repo: summary.repo,
+        event: summary.event,
+        action: summary.action,
+        number: summary.number,
+        title: summary.title,
+        url: summary.url,
+        sender: summary.sender,
+      };
+
+      const expiresAt = nowMs + DEDUP_TTL_MS;
+      const updates = {
+        [META_KEY]: { latestSeq: nextSeq },
+        [`${EVENT_KEY_PREFIX}${padInt(nextSeq)}`]: eventRecord,
+        [dedupHashKey]: { seq: nextSeq, expiresAt },
+        [`${DEDUP_EXP_PREFIX}${padInt(expiresAt)}:${dedupHashKey}`]: dedupHashKey,
+        [rateLimitKey]: { timestamps: [...activeTimestamps, nowMs] },
+      };
+
+      if (dedupDeliveryKey !== null) {
+        updates[dedupDeliveryKey] = { seq: nextSeq, expiresAt };
+        updates[`${DEDUP_EXP_PREFIX}${padInt(expiresAt)}:${dedupDeliveryKey}`] =
+          dedupDeliveryKey;
+      }
+
+      await this.ctx.storage.put(updates);
+
+      // 5. Enforce 200-event retention cap and opportunistically clean up expired dedup keys.
+      await this.#trimExcessEvents();
+      await this.#cleanupExpiredDedup(nowMs);
+
+      return jsonResponse({ ok: true, seq: nextSeq }, 200);
+    });
+  }
+
+  async #handleEvents(url) {
+    const since = Number(url.searchParams.get("since") ?? "0");
+    const initialSeq = Number(url.searchParams.get("initialSeq") ?? "0");
+
+    return this.#runExclusive(async () => {
+      const baseLatestSeq = await this.#resolveCurrentLatestSeq(initialSeq);
+      const listOptions = { prefix: EVENT_KEY_PREFIX };
+      if (since > 0) {
+        listOptions.startAfter = `${EVENT_KEY_PREFIX}${padInt(since)}`;
+      }
+      const eventMap = await this.ctx.storage.list(listOptions);
+
+      const events = [];
+      let maxEventSeq = 0;
+      for (const item of eventMap.values()) {
+        const validated = validateStoredEvent(item);
+        if (validated.seq > maxEventSeq) {
+          maxEventSeq = validated.seq;
+        }
+        if (validated.seq > since) {
+          events.push(toPublicEvent(validated));
+        }
+      }
+
+      const latestSeq = Math.max(baseLatestSeq, maxEventSeq);
+      return jsonResponse({ events, latestSeq }, 200);
+    });
+  }
+
+  async fetch(request) {
+    try {
+      const url = new URL(request.url);
+      if (request.method === "POST" && url.pathname === "/enqueue") {
+        const payload = await request.json();
+        return await this.#handleEnqueue(payload);
+      }
+      if (request.method === "GET" && url.pathname === "/events") {
+        return await this.#handleEvents(url);
+      }
+      return jsonResponse({ ok: false, error: "Not Found" }, 404);
+    } catch (error) {
+      if (error instanceof CorruptedQueueError) {
+        console.error(
+          JSON.stringify({
+            message: "corrupted DO queue data",
+            error: error.message,
+          }),
+        );
+        return jsonResponse(
+          { ok: false, error: "Queue storage is corrupted" },
+          500,
+        );
+      }
+
+      console.error(
+        JSON.stringify({
+          message: "unhandled DO error",
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      return jsonResponse({ ok: false, error: "Internal Server Error" }, 500);
+    }
+  }
 }
 
 async function handleWebhook(request, env) {
@@ -375,9 +755,10 @@ async function handleWebhook(request, env) {
     return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
   }
 
-  if (!env?.QUEUE || typeof env.QUEUE.get !== "function" || typeof env.QUEUE.put !== "function") {
+  const stub = getQueueStub(env);
+  if (!stub) {
     console.error(
-      JSON.stringify({ message: "QUEUE KV binding is not configured" }),
+      JSON.stringify({ message: "QUEUE_DO Durable Object binding is not configured" }),
     );
     return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
   }
@@ -390,6 +771,22 @@ async function handleWebhook(request, env) {
     return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
   }
 
+  const initialSeqResult = parseInitialSeq(env);
+  if (!initialSeqResult.ok) {
+    console.error(
+      JSON.stringify({ message: "INITIAL_SEQ is invalid" }),
+    );
+    return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
+  }
+
+  const rateLimitResult = parseRateLimitPerMinute(env);
+  if (!rateLimitResult.ok) {
+    console.error(
+      JSON.stringify({ message: "RATE_LIMIT_PER_MINUTE is invalid" }),
+    );
+    return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
+  }
+
   // Validate signature header format before reading the request body.
   const signatureHeader = request.headers.get("X-Hub-Signature-256");
   const providedSignatureBytes = parseSignatureHeader(signatureHeader);
@@ -397,7 +794,7 @@ async function handleWebhook(request, env) {
     return jsonResponse({ ok: false, error: "Invalid signature" }, 401);
   }
 
-  // Enforce payload size limit before reading the body when Content-Length is present.
+  // Enforce 512 KiB payload size limit before reading the body when Content-Length is present.
   // Missing Content-Length is allowed and guarded by the streaming byte limit below.
   const contentLengthHeader = request.headers.get("Content-Length");
   if (contentLengthHeader !== null) {
@@ -460,50 +857,26 @@ async function handleWebhook(request, env) {
   const rawDeliveryHeader = request.headers.get("X-GitHub-Delivery");
   const delivery = rawDeliveryHeader ? rawDeliveryHeader.trim() || null : null;
 
-  // KV read-modify-write 競合および書き込みレート制限に関する注意:
-  // - Cloudflare KV は同一キー（`events`）への書き込みが 1 秒あたり 1 回までに制限されており、
-  //   超過すると 429 例外が発生してイベントが保存されず本エンドポイントは 500 を返す。
-  // - GitHub は失敗した Webhook 配信を自動再送しないため、500 となったイベントは手動再送しない限り欠落する。
-  // - 1 回の push でも push / workflow_run / workflow_job / check_run 等の複数イベントが同時到着しうるため、
-  //   購読イベントは必要最小限に絞る運用を前提としている。
-  // - 複数の webhook が同時配送された場合、同一キー `events` に対する read-modify-write が
-  //   競合し、後勝ち上書き（last-write-wins）によって先に書かれたイベントが失われうる。
-  // - Cloudflare KV は結果整合性（eventual consistency）のため、直前の書き込みが反映される前の
-  //   古い値を読んで重複排除漏れや seq の巻き戻し・欠落が起きる可能性がある。
-  // - 本 Worker は低頻度・個人/小規模リポジトリ監視用途のため、この制約を許容して単一 KV キーで
-  //   シンプルに実装している。欠落を許容できない場合や厳密な順序保証・強整合性が必要になった場合は、
-  //   単一ライターで直列化できる Durable Object（または Queues + D1/DO）へ移行すること。
-  const events = await readEvents(env.QUEUE);
+  const [bodyHash, deliveryHash] = await Promise.all([
+    sha256Hex(rawBodyBytes),
+    delivery !== null ? sha256Hex(delivery) : Promise.resolve(null),
+  ]);
 
-  if (delivery !== null) {
-    const existing = events.find((item) => item.delivery === delivery);
-    if (existing) {
-      return jsonResponse(
-        { ok: true, duplicate: true, seq: existing.seq },
-        200,
-      );
-    }
-  }
+  const summary = buildEventSummary({ repo, event, payload });
 
-  const lastSeq = getMaxSeq(events);
-  const nextSeq = lastSeq + 1;
-  const entry = summarizeEvent({
-    seq: nextSeq,
-    ts: new Date().toISOString(),
-    repo,
-    event,
-    payload,
-    delivery,
+  const doRequest = new Request("https://queue-do/enqueue", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      summary,
+      bodyHash,
+      deliveryHash,
+      initialSeq: initialSeqResult.value,
+      rateLimitPerMinute: rateLimitResult.value,
+    }),
   });
 
-  const updatedEvents =
-    events.length >= MAX_EVENTS
-      ? [...events.slice(events.length - MAX_EVENTS + 1), entry]
-      : [...events, entry];
-
-  await env.QUEUE.put(EVENTS_KEY, JSON.stringify(updatedEvents));
-
-  return jsonResponse({ ok: true, seq: nextSeq }, 200);
+  return await stub.fetch(doRequest);
 }
 
 async function handleQueue(request, env, url) {
@@ -555,20 +928,27 @@ async function handleQueue(request, env, url) {
     since = parsedSince;
   }
 
-  if (!env?.QUEUE || typeof env.QUEUE.get !== "function") {
+  const initialSeqResult = parseInitialSeq(env);
+  if (!initialSeqResult.ok) {
     console.error(
-      JSON.stringify({ message: "QUEUE KV binding is not configured" }),
+      JSON.stringify({ message: "INITIAL_SEQ is invalid" }),
     );
     return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
   }
 
-  const events = await readEvents(env.QUEUE);
-  const latestSeq = getMaxSeq(events);
-  const filteredEvents = events
-    .filter((item) => item.seq > since)
-    .map(toPublicEvent);
+  const stub = getQueueStub(env);
+  if (!stub) {
+    console.error(
+      JSON.stringify({ message: "QUEUE_DO Durable Object binding is not configured" }),
+    );
+    return jsonResponse({ ok: false, error: "Server misconfigured" }, 500);
+  }
 
-  return jsonResponse({ events: filteredEvents, latestSeq }, 200);
+  const doUrl = new URL("https://queue-do/events");
+  doUrl.searchParams.set("since", String(since));
+  doUrl.searchParams.set("initialSeq", String(initialSeqResult.value));
+
+  return await stub.fetch(new Request(doUrl, { method: "GET" }));
 }
 
 export default {
@@ -602,7 +982,7 @@ export default {
       if (error instanceof CorruptedQueueError) {
         console.error(
           JSON.stringify({
-            message: "corrupted KV queue data",
+            message: "corrupted DO queue data",
             error: error.message,
           }),
         );

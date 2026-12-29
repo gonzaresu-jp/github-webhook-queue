@@ -1,0 +1,31 @@
+{
+  "name": "github-webhook-queue",
+  "main": "worker.js",
+  "compatibility_date": "2025-04-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "QUEUE_DO",
+        "class_name": "QueueDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["QueueDurableObject"]
+    }
+  ],
+  "vars": {
+    "ALLOWED_REPOS": "example-org/example-repo,example-org/another-repo",
+    // Optional: set on KV -> DO migration so latestSeq continues without rewinding
+    // "INITIAL_SEQ": "0",
+    // Optional: per-repository rate limit per minute (default: 60)
+    // "RATE_LIMIT_PER_MINUTE": "60"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.01 }
+  }
+}
