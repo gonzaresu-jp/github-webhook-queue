@@ -4,6 +4,22 @@
 
 対象リポジトリの GitHub Webhook イベントを検証・重複排除・レート制限・要約し、SQLite バックエンドの Durable Object（`QUEUE_DO` / `QueueDurableObject`）に軽量キューとして保持する Cloudflare Worker です。クライアント側（AI エージェントや定期実行フック等）は Bearer 認証付き `GET /queue` で差分イベントを取得できます。
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/gonzaresu-jp/github-webhook-queue)
+
+### ボタンでデプロイ（推奨）
+
+1. 上の **Deploy to Cloudflare** ボタンを押して Cloudflare アカウントにログインします。
+2. セットアップ画面で以下を入力し、デプロイします（Durable Object `QUEUE_DO` は自動プロビジョニングされます）:
+   - `ALLOWED_REPOS`: 自分のリポジトリを `owner/repo` 形式・カンマ区切りで入力（例: `my-org/my-repo,my-org/another-repo`）
+   - `GITHUB_WEBHOOK_SECRET`: ランダムな長い文字列（例: `openssl rand -hex 32`）
+   - `QUEUE_TOKEN`: `GET /queue` 認証用のランダムな長い文字列（例: `openssl rand -hex 32`）
+3. デプロイ完了後、発行された Worker の URL を確認し、`GET https://<worker>/health` が `{ "ok": true }` を返すことを確認します。
+4. 対象リポジトリの **Settings → Webhooks → Add webhook** で GitHub Webhook を登録します（詳細は [GitHub Webhook の登録](#4-github-webhook-の登録) を参照）:
+   - **Payload URL**: `https://<worker>/webhook`
+   - **Content type**: `application/json`
+   - **Secret**: ステップ 2 で入力した `GITHUB_WEBHOOK_SECRET` と同一の値
+   - **Events**: **Let me select individual events.** を選び、必要なイベントのみ選択（推奨例: `pull_request`, `issue_comment`, `pull_request_review`, `pull_request_review_comment`, `issues`, `push`, `workflow_run`, `check_run`）
+
 ## 構成図
 
 ```text
@@ -36,44 +52,22 @@
 | Var（任意） | `INITIAL_SEQ` | 任意 | 非負整数（既定: `0`）。Durable Object が空のときの `latestSeq` 初期値。KV 版等からの移行時に `seq` を継続させる用途で使用。既存 `seq` より小さい値で巻き戻すことはない。未設定・空文字は `0` 扱い。**不正値（負数・小数・非数値・安全整数超過等）は設定ミス検知のため `500` で fail closed** |
 | Var（任意） | `RATE_LIMIT_PER_MINUTE` | 任意 | リポジトリごとの 1 分あたり新規 enqueue 上限（正の整数、既定: `60`）。未設定・空文字は既定値 `60` 扱い。**不正値（`0`・負数・小数・非数値・安全整数超過等）は設定ミス検知のため `500` で fail closed** |
 
-※ `GITHUB_WEBHOOK_SECRET` と `QUEUE_TOKEN` はソースコードや `wrangler.jsonc` に絶対に記載せず、`wrangler secret put` で登録してください。
+※ `GITHUB_WEBHOOK_SECRET` と `QUEUE_TOKEN` はソースコードや `wrangler.jsonc` に絶対に記載せず、Deploy to Cloudflare のセットアップ画面や `wrangler secret put` で登録してください。
 
 ## デプロイ手順
 
-### 1. Wrangler を使ったデプロイ（推奨）
+### 1. Deploy to Cloudflare ボタンでデプロイ（推奨）
 
-1. 同梱の [`wrangler.jsonc.example`](./wrangler.jsonc.example) を参考に `wrangler.jsonc` を作成します（`ALLOWED_REPOS` 等は自身の環境に合わせて置き換えてください）:
-   ```jsonc
-   {
-     "name": "github-webhook-queue",
-     "main": "worker.js",
-     "compatibility_date": "2025-04-01",
-     "durable_objects": {
-       "bindings": [
-         {
-           "name": "QUEUE_DO",
-           "class_name": "QueueDurableObject"
-         }
-       ]
-     },
-     "migrations": [
-       {
-         "tag": "v1",
-         "new_sqlite_classes": ["QueueDurableObject"]
-       }
-     ],
-     "vars": {
-       "ALLOWED_REPOS": "example-org/example-repo,example-org/another-repo"
-     },
-     "observability": {
-       "enabled": true,
-       "logs": { "enabled": true, "head_sampling_rate": 1 },
-       "traces": { "enabled": true, "head_sampling_rate": 0.01 }
-     }
-   }
-   ```
-   ※ `ALLOWED_REPOS` にプライベートリポジトリ名を含めたい場合は、`vars` ではなく `npx wrangler secret put ALLOWED_REPOS` で Secret として登録することもできます。
-   ※ 一度デプロイした `migrations` の履歴（`tag: "v1"` 等）は Wrangler 管理上削除せずそのまま残してください。
+最も簡単な手順です。冒頭の **Deploy to Cloudflare** ボタンから Cloudflare のセットアップ画面を開き、`ALLOWED_REPOS`・`GITHUB_WEBHOOK_SECRET`・`QUEUE_TOKEN` を入力するだけで、Durable Object（`QUEUE_DO`）のプロビジョニングとデプロイまで自動で完了します。具体的なステップは [ボタンでデプロイ（推奨）](#ボタンでデプロイ推奨) を参照してください。
+
+### 2. 手動デプロイ（代替手段）
+
+#### Wrangler CLI を使ったデプロイ
+
+1. リポジトリルートの [`wrangler.jsonc`](./wrangler.jsonc) の `vars.ALLOWED_REPOS` を自身の対象リポジトリ（`owner/repo` カンマ区切り）に合わせて編集します。
+   - `ALLOWED_REPOS` にプライベートリポジトリ名を含めたい場合は、`vars` ではなく `npx wrangler secret put ALLOWED_REPOS` で Secret として登録することもできます。
+   - ローカル開発（`npx wrangler dev`）で Secret を使う場合は、同梱の [`.dev.vars.example`](./.dev.vars.example) を `.dev.vars` にコピーして値を設定してください（`.dev.vars` は `.gitignore` 済みです）。
+   - 一度デプロイした `migrations` の履歴（`tag: "v1"` 等）は Wrangler 管理上削除せずそのまま残してください。
 2. Secret を設定します（値は対話入力で設定し、リポジトリに保存しないこと）:
    ```bash
    npx wrangler secret put GITHUB_WEBHOOK_SECRET
@@ -81,10 +75,13 @@
    ```
 3. デプロイします:
    ```bash
+   npm run deploy
+   # または
    npx wrangler deploy
    ```
+4. デプロイ後、`GET https://<your-worker-subdomain>.workers.dev/health` が `{ "ok": true }` を返すことを確認します。
 
-#### 代替手段: `deploy.py` による Cloudflare API 直接デプロイ
+#### `deploy.py` による Cloudflare API 直接デプロイ
 
 Wrangler を使わず Python 標準ライブラリのみで Cloudflare API へ直接アップロードしたい場合は、同梱の `deploy.py` を利用できます。以下の環境変数を設定した上で `python3 deploy.py` を実行してください（未設定の必須変数がある場合はエラー終了し、シークレット値は一切出力しません）。
 
@@ -97,7 +94,7 @@ Wrangler を使わず Python 標準ライブラリのみで Cloudflare API へ�
   - `DO_MIGRATION_TAG`（既定: `v1`）
   - `SKIP_DO_MIGRATION`（`1` / `true` を指定すると `migrations` を省略。**初回 DO 作成デプロイ後は、`v1` マイグレーション再適用エラーを避けるため 2 回目以降の `deploy.py` 実行時に `SKIP_DO_MIGRATION=1` を指定してください**）
 
-### 2. 旧 KV 版から Durable Object 版への移行手順（`INITIAL_SEQ`）
+### 3. 旧 KV 版から Durable Object 版への移行手順（`INITIAL_SEQ`）
 
 既存のクライアントが保持しているカーソル（`since`）を壊さず、連番 `seq` の逆転（クライアントの `since` 以下での採番によるイベント取りこぼし）を防ぐ移行手順です。
 
@@ -120,7 +117,7 @@ Wrangler を使わず Python 標準ライブラリのみで Cloudflare API へ�
 6. 移行完了後、`INITIAL_SEQ` は残したままでも削除しても構いません（DO にイベントが 1 件以上保存された後は永続化された `latestSeq` が使われ、より小さい `INITIAL_SEQ` や削除によって巻き戻ることはありません）。
 7. 移行が安定したら、不要になった旧 KV Namespace は Cloudflare ダッシュボードまたは Wrangler から削除してください。
 
-### 3. GitHub Webhook の登録
+### 4. GitHub Webhook の登録
 
 対象リポジトリの **Settings → Webhooks → Add webhook** から以下を設定します。
 

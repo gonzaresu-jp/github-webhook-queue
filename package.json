@@ -5,6 +5,23 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "deploy": "npx --yes wrangler deploy"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ALLOWED_REPOS": {
+        "description": "Comma-separated list of allowed GitHub repositories in `owner/repo` format (case-sensitive, e.g. `my-org/my-repo,my-org/another-repo`)."
+      },
+      "GITHUB_WEBHOOK_SECRET": {
+        "description": "Random secret string for verifying GitHub Webhook HMAC SHA-256 signatures (e.g. generate with `openssl rand -hex 32`). Set the same value in your GitHub repository Webhook settings."
+      },
+      "QUEUE_TOKEN": {
+        "description": "Random bearer token for authenticating `GET /queue` polling requests via `Authorization: Bearer <token>` (e.g. generate with `openssl rand -hex 32`)."
+      },
+      "QUEUE_DO": {
+        "description": "SQLite-backed Durable Object (`QueueDurableObject`) storing queued webhook summaries, 7-day deduplication entries, and per-repository rate-limit state."
+      }
+    }
   }
 }
